@@ -85,6 +85,8 @@ class DeviceArrays:
         return array
 
 
+device_arrays = DeviceArrays()
+
 def measure(x, scales, backend, reference):
     row = dict(status="ok")
     if backend == "cpu":
@@ -105,7 +107,7 @@ def measure(x, scales, backend, reference):
         if len(x) == 1:
             output = (dfa_worker(0, data, degree, scales, xp=cp)[0][1],)
         else:
-            output = dpcca_worker(scales, data, step, degree, xp=DeviceArrays())
+            output = dpcca_worker(scales, data, step, degree, xp=device_arrays)
         stream.synchronize()
         computed = perf_counter()
         result = tuple(cp.asnumpy(v) for v in output)
@@ -124,8 +126,6 @@ def measure(x, scales, backend, reference):
 
     if not all(np.isfinite(v).all() for v in result):
         raise ValueError("Non-finite result")
-    if len(x) == 1 and len(set(scales)) >= 2 and np.all(result[0] > 0):
-        row["hurst_est"] = np.polyfit(np.log(scales), np.log(result[0]), 1)[0] / 2
     return row, result
 
 
@@ -164,7 +164,7 @@ folder = HERE / "results" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
 folder.mkdir(parents=True)
 (folder / "system.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
 print(folder, info["gpu"] or "CPU only")
-fields = "algorithm length signals scales input_hash backend repeat total_ms h2d_ms compute_ms d2h_ms pool_mib max_error hurst_est status detail".split()
+fields = "algorithm length signals scales input_hash backend repeat total_ms h2d_ms compute_ms d2h_ms pool_mib max_error status detail".split()
 with (folder / "results.csv").open("w", newline="", encoding="utf-8") as file:
     writer = csv.DictWriter(file, fieldnames=fields)
     writer.writeheader()
