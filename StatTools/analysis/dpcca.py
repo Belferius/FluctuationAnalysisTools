@@ -3,12 +3,12 @@ import warnings
 from collections.abc import Iterable
 from contextlib import closing
 from ctypes import c_double
+from functools import lru_cache, partial
 from functools import partial
 from multiprocessing import Pool
 from typing import Union
 
 import numpy as np
-
 
 def _get_xp(backend: str):
     if backend not in ("cpu", "cuda"):
@@ -29,6 +29,21 @@ def _get_xp(backend: str):
 
     return cp
 
+@lru_cache(maxsize=256)
+def _get_q(s, order, xp, device_id):
+    """Cache the thin polynomial basis separately for each CPU/CUDA device."""
+    t = xp.arange(s, dtype=float)
+    t = (t - t.mean()) / xp.maximum(t.std(), 1.0)
+    X = xp.vander(t, order + 1, increasing=True)
+    Q, _ = xp.linalg.qr(X, mode="reduced")
+    return Q
+
+
+def _detrend_segment(y_segment, degree, xp=np):
+    """Remove a polynomial trend from equally spaced samples in each column."""
+    device_id = None if xp is np else xp.cuda.runtime.getDevice()
+    Q = _get_q(y_segment.shape[0], degree, xp, device_id)
+    return y_segment - Q @ (Q.T @ y_segment)
 
 def _covariation_single_signal(signal: np.ndarray, xp=np):
     """
@@ -91,24 +106,6 @@ def _cross_correlation(R: np.ndarray, xp=np):
     return P
 
 
-def _detrend(current_signal: np.ndarray, pd: np.int32, xp=np):
-    """Returns detrended data for dpcca ananlysis
-    Args:
-        current_signal (np.ndarray): Array with original data or data with time lags.
-        pd (np.int32): polynomial degree.
-
-    Returns:
-        y_detrended(np.ndarray): Detrended data array.
-    """
-    current_signal_values = len(current_signal)
-    xw = xp.arange(current_signal_values, dtype=xp.int32)
-    p_fit = xp.polyfit(xw, current_signal, deg=pd)
-    z_fit = xp.polyval(p_fit, xw)
-    y_detrended = xp.zeros_like(current_signal, dtype=xp.float64)
-    y_detrended[:] = current_signal - z_fit
-    return y_detrended
-
-
 # @profile()
 def dpcca_worker(
     s: Union[int, Iterable],
@@ -146,12 +143,6 @@ def dpcca_worker(
     P = xp.zeros((len(s_current), shape[0], shape[0]), dtype=float)
 
     for s_i, s_val in enumerate(s_current):
-        window_start_indices = np.arange(
-            0, shape[1] - s_val + 1, int(step * s_val)
-        )  # array of starting indeces of sliding windows
-
-        Xw = xp.arange(s_val, dtype=int)
-
         Y = []
 
         signal_view = xp.lib.stride_tricks.sliding_window_view(
@@ -169,9 +160,8 @@ def dpcca_worker(
                     F = xp.asnumpy(F)
                 return P, R, F
 
-            p = xp.polyfit(Xw, W, deg=pd)
-            Z = xp.polynomial.polynomial.polyval(Xw, p[::-1]).T
-            Y.append((Z - W).T.reshape(-1))
+            residuals = _detrend_segment(W, pd, xp)
+            Y.append((-residuals).T.reshape(-1))
 
             if gc_params is not None:
                 if n % gc_params[0] == 0:
@@ -328,19 +318,12 @@ def tds_dpcca_worker(
                     shift_sig = -lag
                     shift_sig_lag = 0
 
-                signal_windows = xp.zeros((n_signals, cross_points), dtype=float)
-                signal_lag_windows = xp.zeros((n_signals, cross_points), dtype=float)
-
-                for sig_idx in range(n_signals):
-                    data_true = signal_view[
-                        sig_idx, w, shift_sig : shift_sig + cross_points
-                    ]  # detrended array with selected data
-                    data_lag_true = signal_view[
-                        sig_idx, w, shift_sig_lag : cross_points + shift_sig_lag
-                    ]  # detrended array with selected data with time lags
-
-                    signal_windows[sig_idx] = _detrend(data_true, pd, xp)
-                    signal_lag_windows[sig_idx] = _detrend(data_lag_true, pd, xp)
+                data_true = signal_view[:, w, shift_sig : shift_sig + cross_points]
+                data_lag_true = signal_view[
+                    :, w, shift_sig_lag : shift_sig_lag + cross_points
+                ]
+                signal_windows = _detrend_segment(data_true.T, pd, xp).T
+                signal_lag_windows = _detrend_segment(data_lag_true.T, pd, xp).T
 
                 covariation = _covariation(signal_windows, signal_lag_windows, xp)
                 correlation = _correlation(covariation, xp)
