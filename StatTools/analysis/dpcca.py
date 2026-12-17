@@ -3,12 +3,14 @@ import warnings
 from collections.abc import Iterable
 from contextlib import closing
 from ctypes import c_double
-from functools import lru_cache, partial
 from functools import partial
 from multiprocessing import Pool
 from typing import Union
 
 import numpy as np
+
+from .dfa import _detrend_segment
+
 
 def _get_xp(backend: str):
     if backend not in ("cpu", "cuda"):
@@ -29,21 +31,6 @@ def _get_xp(backend: str):
 
     return cp
 
-@lru_cache(maxsize=256)
-def _get_q(s, order, xp, device_id):
-    """Cache the thin polynomial basis separately for each CPU/CUDA device."""
-    t = xp.arange(s, dtype=float)
-    t = (t - t.mean()) / xp.maximum(t.std(), 1.0)
-    X = xp.vander(t, order + 1, increasing=True)
-    Q, _ = xp.linalg.qr(X, mode="reduced")
-    return Q
-
-
-def _detrend_segment(y_segment, degree, xp=np):
-    """Remove a polynomial trend from equally spaced samples in each column."""
-    device_id = None if xp is np else xp.cuda.runtime.getDevice()
-    Q = _get_q(y_segment.shape[0], degree, xp, device_id)
-    return y_segment - Q @ (Q.T @ y_segment)
 
 def _covariation_single_signal(signal: np.ndarray, xp=np):
     """
@@ -143,33 +130,64 @@ def dpcca_worker(
     P = xp.zeros((len(s_current), shape[0], shape[0]), dtype=float)
 
     for s_i, s_val in enumerate(s_current):
-        Y = []
+        if xp is not np:
+            # Create sliding windows
+            windows = xp.lib.stride_tricks.sliding_window_view(
+                cumsum_arr, s_val, axis=1
+            )
+            windows = windows[:, :: int(step * s_val)]
+            count = windows.shape[1]
 
-        signal_view = xp.lib.stride_tricks.sliding_window_view(
-            cumsum_arr, s_val, axis=1
-        )
-        signal_view = signal_view[:, :: int(step * s_val)]
+            # Residual budget: 256 MiB
+            batch = max(1, (256 * 1024**2) // (8 * shape[0] * int(s_val)))
 
-        for n in range(cumsum_arr.shape[0]):
-            W = signal_view[n].T
-            if W.size == 0:
-                print(f"\tFor s = {s_val} W is an empty slice!")
-                if xp is not np:
-                    P = xp.asnumpy(P)
-                    R = xp.asnumpy(R)
-                    F = xp.asnumpy(F)
-                return P, R, F
+            for start in range(0, count, batch):
+                # Select window batch
+                block = windows[:, start : start + batch]
+                # Allocate residuals
+                Y = xp.empty((shape[0], block.shape[1] * s_val), dtype=float)
+                for n in range(shape[0]):
+                    # Remove polynomial trend
+                    residuals = _detrend_segment(block[n].T, pd, xp)
+                    Y[n].reshape(block.shape[1], s_val)[:] = residuals.T
+                    del residuals
+                    if gc_params is not None and n % gc_params[0] == 0:
+                        gc.collect(gc_params[1])
 
-            residuals = _detrend_segment(W, pd, xp)
-            Y.append((-residuals).T.reshape(-1))
+                # Accumulate weighted covariance
+                F[s_i] += _covariation(Y, xp=xp) * block.shape[1]
+                del Y
 
-            if gc_params is not None:
-                if n % gc_params[0] == 0:
-                    gc.collect(gc_params[1])
+            # Average over windows
+            F[s_i] /= count
+        else:
+            Y = []
 
-        Y = xp.stack(Y)
+            signal_view = xp.lib.stride_tricks.sliding_window_view(
+                cumsum_arr, s_val, axis=1
+            )
+            signal_view = signal_view[:, :: int(step * s_val)]
 
-        F[s_i] = _covariation(Y, xp=xp)
+            for n in range(cumsum_arr.shape[0]):
+                W = signal_view[n].T
+                if W.size == 0:
+                    print(f"\tFor s = {s_val} W is an empty slice!")
+                    if xp is not np:
+                        P = xp.asnumpy(P)
+                        R = xp.asnumpy(R)
+                        F = xp.asnumpy(F)
+                    return P, R, F
+
+                residuals = _detrend_segment(W, pd, xp)
+                Y.append((-residuals).T.reshape(-1))
+
+                if gc_params is not None:
+                    if n % gc_params[0] == 0:
+                        gc.collect(gc_params[1])
+
+            Y = xp.stack(Y)
+
+            F[s_i] = _covariation(Y, xp=xp)
         R[s_i] = _correlation(F[s_i], xp=xp)
         P[s_i] = _cross_correlation(R[s_i], xp=xp)
 
