@@ -405,8 +405,8 @@ def dpcca(
         n_integral (int, optional): Number of cumsum operation before computation. Defaults to 1.
 
     Raises:
-        ValueError: All input S values are larger than vector shape / 4.
-        ValueError: Cannot use S > L / 4.
+        ValueError: No valid scales below the series length remain.
+        ValueError: With max_lag, scales must not exceed L / 4.
 
     Returns:
         tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]: [P, R, F^2, S], where
@@ -492,15 +492,38 @@ def dpcca(
         concatenate_all = True
 
     if isinstance(s, Iterable):
-        init_s_len = len(s)
-        s = list(filter(lambda x: x <= arr.shape[1] / 4, s))
+        s = list(s)
+
         if len(s) < 1:
-            raise ValueError("All input S values are larger than vector shape / 4 !")
-        if len(s) != init_s_len:
-            print(f"\tDPCAA warning: only following S values are in use: {s}")
+            raise ValueError("No input S values were provided!")
+
+        init_s = list(s)
+        s = [x for x in s if x < arr.shape[1]]
+
+        if len(s) < 1:
+            raise ValueError(
+                f"All input S values exceed or equal vector length L={arr.shape[1]}!"
+            )
+        if len(s) != len(init_s):
+            print(
+                f"\tDPCCA warning: some S values exceed vector length "
+                f"L = {arr.shape[1]} and will be ignored. Used S: {s}"
+            )
+
+        if any(x > arr.shape[1] / 4 for x in s):
+            print(
+                f"\tDPCCA warning: some S values exceed the recommended limit "
+                f"L / 4 = {arr.shape[1] / 4:.3f} and will still be used: {s}"
+            )
+
     elif isinstance(s, (float, int)):
+        if s >= arr.shape[1]:
+            raise ValueError(f"Cannot use S >= L. Got S={s}, L={arr.shape[1]}")
         if s > arr.shape[1] / 4:
-            raise ValueError("Cannot use S > L / 4")
+            print(
+                f"\tDPCCA warning: S={s} exceeds the recommended limit "
+                f"L / 4 = {arr.shape[1] / 4:.3f} and will still be used"
+            )
         s = (s,)
 
     if processes == 1 or len(s) == 1:
