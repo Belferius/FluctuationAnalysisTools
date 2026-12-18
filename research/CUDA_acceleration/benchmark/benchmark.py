@@ -47,7 +47,11 @@ def system_info():
                 cpu = line.split(":", 1)[1].strip()
                 break
     code = hashlib.sha256()
-    for path in ["analysis/dfa.py", "analysis/dpcca.py", "generators/kasdin_generator.py"]:
+    for path in [
+        "analysis/dfa.py",
+        "analysis/dpcca.py",
+        "generators/kasdin_generator.py",
+    ]:
         code.update((ROOT / "StatTools" / path).read_bytes().replace(b"\r\n", b"\n"))
     code.update(Path(__file__).read_bytes().replace(b"\r\n", b"\n"))
     info = dict(
@@ -87,6 +91,7 @@ class DeviceArrays:
 
 device_arrays = DeviceArrays()
 
+
 def measure(x, scales, backend, reference):
     row = dict(status="ok")
     if backend == "cpu":
@@ -119,7 +124,9 @@ def measure(x, scales, backend, reference):
         row["compute_ms"] = (computed - uploaded) * 1000
         row["d2h_ms"] = (end - computed) * 1000
         row["pool_mib"] = cp.get_default_memory_pool().total_bytes() / 2**20
-        row["max_error"] = max(float(np.max(abs(a - b))) for a, b in zip(result, reference))
+        row["max_error"] = max(
+            float(np.max(abs(a - b))) for a, b in zip(result, reference)
+        )
         for a, b in zip(result, reference):
             if a.shape != b.shape or not np.allclose(a, b, rtol=1e-7, atol=1e-10):
                 row["status"] = "mismatch"
@@ -139,7 +146,7 @@ def run_case(writer, file, x, scales):
         input_hash=hashlib.sha256(x).hexdigest(),
     )
     reference = None
-    for backend in (["cpu", "cuda"] if cp is not None else ["cpu"]):
+    for backend in ["cpu", "cuda"] if cp is not None else ["cpu"]:
         print(algo, x.shape, backend, flush=True)
         if backend == "cuda":
             cp.get_default_memory_pool().free_all_blocks()
